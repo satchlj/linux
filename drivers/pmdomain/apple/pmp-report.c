@@ -1740,6 +1740,11 @@ EXPORT_SYMBOL_GPL(apple_pmp_report_wait_ready);
 #define PMP_FLOOR_SAMPLE_MS		30
 /* The PMP answers a floor change within a few ms; 1 s is a firmware failure. */
 #define PMP_FLOOR_CONFIRM_MS		1000
+#define PMP_FLOOR_RESUME_HOLD_MS	15000	/* no raise this long after resume */
+
+static unsigned int resume_hold_ms = PMP_FLOOR_RESUME_HOLD_MS;
+module_param(resume_hold_ms, uint, 0644);
+MODULE_PARM_DESC(resume_hold_ms, "After system resume, let the CPU memory floor drop but not rise for this many ms (default: 15000)");
 #define PMP_FLOOR_START_POLLS		600	/* 1 s each, for the PMP to report ready */
 
 struct pmp_floor {
@@ -1772,6 +1777,7 @@ struct pmp_floor {
 	bool confirm_raise, confirm_drop, held_valid;
 	u64 target;
 	u64 confirm_since, held_resp, resp[4], last_confirm_us;
+	u64 resume_hold_until;	/* no raise before this (ns, ktime) */
 	/* Sampling state. */
 	bool primed;
 	u64 *cpu_idle, *cpu_wall;
@@ -2062,6 +2068,9 @@ static void pmp_floor_sample(struct pmp_floor *f)
 	pmp_floor_check(f, now);
 	if (f->faulted)
 		return;
+	/* Just after resume the floor may drop but not rise. */
+	if (now < f->resume_hold_until)
+		f->reason = 0;
 	act = pmp_floor_gov_step(&f->gov, &f->cfg, now, f->reason);
 	if (act == PMP_FLOOR_RAISE) {
 		pmp_floor_raise(f, now);
@@ -2447,8 +2456,21 @@ static int apple_pmp_report_suspend(struct device *dev)
 		return 0;
 	mutex_lock(&f->lock);
 	f->suspended = true;
-	if (f->admitted && !f->stopped)
-		pmp_floor_release(f, ktime_get_ns(), "suspend");
+	if (f->admitted && !f->stopped) {
+		u64 start = ktime_get_ns();
+
+		pmp_floor_release(f, start, "suspend");
+		/*
+		 * Do not sleep with a memory DVFS transition in flight: wait,
+		 * within the usual confirm window, until the PMP reports the
+		 * drop. pmp_floor_check() clears confirm_drop on confirmation
+		 * and faults the governor if the window runs out.
+		 */
+		while (f->confirm_drop && !f->faulted) {
+			usleep_range(1000, 2000);
+			pmp_floor_check(f, ktime_get_ns());
+		}
+	}
 	mutex_unlock(&f->lock);
 	pmp_floor_cancel(f);
 	return 0;
@@ -2463,6 +2485,8 @@ static int apple_pmp_report_resume(struct device *dev)
 		return 0;
 	mutex_lock(&f->lock);
 	f->suspended = false;
+	f->resume_hold_until = ktime_get_ns() +
+			       (u64)READ_ONCE(resume_hold_ms) * NSEC_PER_MSEC;
 	if (!f->stopped && !f->admitted && !f->why)
 		queue_delayed_work(system_freezable_power_efficient_wq, &f->start_work, 0);
 	pmp_floor_prime(f);
